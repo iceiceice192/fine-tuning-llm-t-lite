@@ -38,7 +38,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # Если токен не установлен, добавь здесь:
 if not HF_TOKEN:
-    HF_TOKEN = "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"  # ← ВСТАВЬ СВОЙ ТОКЕН
+    HF_TOKEN = "####"  # ← ВСТАВЬ СВОЙ ТОКЕН
     print(f"✓ Using HF_TOKEN: {HF_TOKEN[:10]}...")
 
 os.makedirs(OUT_DIR, exist_ok=True)
