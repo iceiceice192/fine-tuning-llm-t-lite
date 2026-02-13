@@ -1,7 +1,10 @@
-# finetune_tlite_lora.py
 import os
 import json
 import torch
+import argparse
+import sys
+import json
+from peft import PeftModel, LoraConfig
 from datasets import load_dataset
 from transformers import (
     AutoTokenizer,
@@ -9,6 +12,7 @@ from transformers import (
     TrainingArguments,
     Trainer,
     DataCollatorForLanguageModeling,
+    BitsAndBytesConfig,
 )
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, PeftModel
 import math
@@ -21,17 +25,20 @@ LORA_R = 8
 LORA_ALPHA = 16
 LORA_DROPOUT = 0.05
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "down_proj", "up_proj"]
-BATCH_SIZE = 4
+BATCH_SIZE = 1  # Reduced batch size
 EPOCHS = 3
 MAX_LENGTH = 1024
-GRAD_ACCUM_STEPS = 1
+GRAD_ACCUM_STEPS = 4  # Increased gradient accumulation steps
 LEARNING_RATE = 2e-4
 SAVE_PEFT_DIR = os.path.join(OUT_DIR, "lora_adapter")
 HF_TOKEN = os.getenv("HF_TOKEN")
 
+# Add this line to avoid CUDA memory fragmentation
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 # Если токен не установлен, добавь здесь:
 if not HF_TOKEN:
-    HF_TOKEN = "hf_ваш_токен"  # ← ВСТАВЬ СВОЙ ТОКЕН
+    HF_TOKEN = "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"  # ← ВСТАВЬ СВОЙ ТОКЕН
     print(f"✓ Using HF_TOKEN: {HF_TOKEN[:10]}...")
 
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -142,38 +149,55 @@ def prepare_dataset(tokenizer, ds):
 def load_model_and_tokenizer(model_name):
     print(f"Loading tokenizer from {model_name}...")
     tokenizer = AutoTokenizer.from_pretrained(
-        model_name, 
+        model_name,
         use_fast=True,
         token=HF_TOKEN
     )
-    
+
     # Добавляем pad_token если его нет
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    
+
     cuda_available = torch.cuda.is_available()
     print(f"CUDA available: {cuda_available}")
-    
+
     if cuda_available:
-        print("Loading model in 8-bit...")
+        print("Loading model with BitsAndBytesConfig for 4-bit...")
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True, # Changed to 4-bit quantization
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+        max_memory = {0: "13GiB", "cpu": "60GiB"} # Adjust these values based on actual GPU/CPU resources
+
         model = AutoModelForCausalLM.from_pretrained(
             model_name,
-            load_in_8bit=True,
+            quantization_config=bnb_config,
             device_map="auto",
+            max_memory=max_memory,
             trust_remote_code=True,
             token=HF_TOKEN
         )
         model = prepare_model_for_kbit_training(model)
     else:
-        print("Loading model on CPU (float32)...")
+        print("Loading OPTIMIZED CPU model...")
+        # ✅ Квантизация на CPU через bitsandbytes
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
         model = AutoModelForCausalLM.from_pretrained(
             model_name,
-            dtype=torch.float32,
-            device_map={"": "cpu"},
+            quantization_config=bnb_config,
+            device_map="cpu",
+            low_cpu_mem_usage=True,
             trust_remote_code=True,
             token=HF_TOKEN
         )
-    
+
     return model, tokenizer
 
 # ==== LoRA конфигурация ====
@@ -195,18 +219,24 @@ def train():
     print("=" * 50)
     print("Starting training...")
     print("=" * 50)
-    
+
+    # Set locale for proper character encoding handling
+    os.environ["LC_ALL"] = "en_US.UTF-8"
+    os.environ["LANG"] = "en_US.UTF-8"
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    print("✓ Environment locale set to UTF-8")
+
     # Загрузка данных
     raw = load_local_jsonl(DATA_PATH)
     model, tokenizer = load_model_and_tokenizer(MODEL_NAME)
     train_ds = prepare_dataset(tokenizer, raw)
-    
+
     # Data collator
     data_collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
-    
+
     # Применяем LoRA
     model = apply_lora(model)
-    
+
     # Training args
     training_args = TrainingArguments(
         output_dir=OUT_DIR,
@@ -214,38 +244,40 @@ def train():
         gradient_accumulation_steps=GRAD_ACCUM_STEPS,
         num_train_epochs=EPOCHS,
         learning_rate=LEARNING_RATE,
+        dataloader_pin_memory=False,  # Для CPU
         fp16=torch.cuda.is_available(),
         logging_steps=10,  # Чаще логировать
         save_strategy="epoch",  # ✅ СОХРАНЯТЬ ПОСЛЕ КАЖДОЙ ЭПОХИ
         save_total_limit=2,
         remove_unused_columns=False,
         report_to="none",
+        gradient_checkpointing=True, # Enable gradient checkpointing
     )
-    
+
     trainer = Trainer(
         model=model,
         args=training_args,
         train_dataset=train_ds,
         data_collator=data_collator,
     )
-    
+
     # Обучение
     print("\n" + "=" * 50)
     print("Training started...")
     print("=" * 50 + "\n")
     trainer.train()
-    
+
     # ✅ ПРАВИЛЬНОЕ СОХРАНЕНИЕ
     print(f"\n{'='*50}")
     print(f"Saving LoRA adapter to {SAVE_PEFT_DIR}")
     print("=" * 50)
-    
+
     model.save_pretrained(SAVE_PEFT_DIR)
     tokenizer.save_pretrained(SAVE_PEFT_DIR)
-    
+
     print(f"✓ LoRA adapter saved successfully!")
     print(f"✓ Location: {SAVE_PEFT_DIR}")
-    
+
     # Проверяем что файлы созданы
     files = os.listdir(SAVE_PEFT_DIR)
     print(f"✓ Saved files: {files}")
@@ -253,55 +285,68 @@ def train():
 # ==== ✅ ИСПРАВЛЕНА ФУНКЦИЯ INFERENCE ====
 def inference_example(prompt, adapter_dir=SAVE_PEFT_DIR):
     print(f"Loading model for inference from {adapter_dir}...")
-    
+
     cuda = torch.cuda.is_available()
-    
+    base = None
+
     # Загружаем базовую модель
     if cuda:
+        print("Loading base model with BitsAndBytesConfig for 4-bit...")
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True, # Changed to 4-bit quantization
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+        max_memory = {0: "13GiB", "cpu": "60GiB"} # Adjust these values based on actual GPU/CPU resources
+
         base = AutoModelForCausalLM.from_pretrained(
-            MODEL_NAME, 
-            load_in_8bit=True, 
-            device_map="auto", 
+            MODEL_NAME,
+            quantization_config=bnb_config,
+            device_map="auto",
+            max_memory=max_memory,
             trust_remote_code=True,
             token=HF_TOKEN
         )
     else:
-        base = AutoModelForCausalLM.from_pretrained(
-            MODEL_NAME, 
-            dtype=torch.float32, 
-            device_map={"": "cpu"}, 
-            trust_remote_code=True,
-            token=HF_TOKEN
+        print("Loading OPTIMIZED CPU model...")
+        # ✅ Квантизация на CPU через bitsandbytes
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
         )
-    
-    # Загружаем токенизатор
-    tokenizer = AutoTokenizer.from_pretrained(
-        adapter_dir,  # Из папки адаптера
-        use_fast=True
+        base = AutoModelForCausalLM.from_pretrained(
+        MODEL_NAME,
+        torch_dtype=torch.bfloat16,
+        low_cpu_mem_usage=True,
+        device_map="cpu",
+        trust_remote_code=True,
+        token=HF_TOKEN
     )
     
-    # Загружаем PEFT адаптер
-    print(f"Loading LoRA adapter...")
-    peft_model = PeftModel.from_pretrained(base, adapter_dir)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=True, token=HF_TOKEN)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    
+    # РАБОЧАЯ ЗАГРУЗКА LoRA БЕЗ HF HUB
+    config_path = os.path.join(adapter_dir, "adapter_config.json")
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config_dict = json.load(f)
+    
+    peft_config = LoraConfig(**config_dict)
+    peft_model = get_peft_model(base, peft_config)
+    peft_model.load_state_dict(
+        torch.load(os.path.join(adapter_dir, "adapter_model.safetensors"), map_location="cpu"), strict=False
+    )
     peft_model.eval()
     
     # Генерация
-    print(f"Generating response...")
     inputs = tokenizer(prompt, return_tensors="pt").to(peft_model.device)
-    
     with torch.no_grad():
-        outputs = peft_model.generate(
-            **inputs, 
-            max_new_tokens=256, 
-            do_sample=True,
-            temperature=0.7,
-            top_p=0.9
-        )
-    
-    # Декодируем
+        outputs = peft_model.generate(**inputs, max_new_tokens=256, do_sample=True, temperature=0.7)
     generated = tokenizer.decode(outputs[0], skip_special_tokens=True)
-    
-    # Убираем промпт из ответа
     if generated.startswith(prompt):
         generated = generated[len(prompt):].strip()
     
@@ -309,11 +354,12 @@ def inference_example(prompt, adapter_dir=SAVE_PEFT_DIR):
 
 # ==== Запуск ====
 if __name__ == "__main__":
-    import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["train", "inference"], default="train")
     parser.add_argument("--prompt", type=str, default=None)
-    args = parser.parse_args()
+
+    # Use parse_known_args to ignore unknown arguments passed by the kernel
+    args, unknown = parser.parse_known_args()
 
     if args.mode == "train":
         train()
