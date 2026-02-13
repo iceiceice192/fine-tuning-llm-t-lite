@@ -4,7 +4,6 @@ import torch
 import argparse
 import sys
 import json
-from peft import PeftModel, LoraConfig
 from datasets import load_dataset
 from transformers import (
     AutoTokenizer,
@@ -15,6 +14,7 @@ from transformers import (
     BitsAndBytesConfig,
 )
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, PeftModel
+from safetensors.torch import load_file
 import math
 
 # ==== ПАРАМЕТРЫ ====
@@ -319,7 +319,7 @@ def inference_example(prompt, adapter_dir=SAVE_PEFT_DIR):
         )
         base = AutoModelForCausalLM.from_pretrained(
         MODEL_NAME,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
         device_map="cpu",
         trust_remote_code=True,
@@ -331,14 +331,17 @@ def inference_example(prompt, adapter_dir=SAVE_PEFT_DIR):
         tokenizer.pad_token = tokenizer.eos_token
     
     # РАБОЧАЯ ЗАГРУЗКА LoRA БЕЗ HF HUB
+    # Config
     config_path = os.path.join(adapter_dir, "adapter_config.json")
     with open(config_path, 'r', encoding='utf-8') as f:
         config_dict = json.load(f)
-    
     peft_config = LoraConfig(**config_dict)
+    
+    # Модель + веса
     peft_model = get_peft_model(base, peft_config)
     peft_model.load_state_dict(
-        torch.load(os.path.join(adapter_dir, "adapter_model.safetensors"), map_location="cpu"), strict=False
+        load_file(os.path.join(adapter_dir, "adapter_model.safetensors"), device="cpu"), 
+        strict=False
     )
     peft_model.eval()
     
